@@ -287,8 +287,8 @@ class PrismTrainingTest(parameterized.TestCase):
     np.testing.assert_allclose(encoded['A'], expected_a, atol=2e-6)
     np.testing.assert_allclose(encoded['B'], expected_b, atol=2e-6)
     decoded = transform(encoded, inverse=True)
-    for role in grads:
-      np.testing.assert_allclose(decoded[role], grads[role], atol=5e-6)
+    for role, grad in grads.items():
+      np.testing.assert_allclose(decoded[role], grad, atol=5e-6)
 
   def test_polar_update_matches_rotated_svd_update(self):
     a, b = _factors()
