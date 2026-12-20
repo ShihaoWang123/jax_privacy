@@ -23,7 +23,6 @@ import jax.numpy as jnp
 from jax_privacy import clipping
 from jax_privacy import noise_addition
 from jax_privacy import optimizers
-from jax_privacy.experimental import _prism_geometry
 from jax_privacy.experimental import prism
 import numpy as np
 import optax
@@ -55,8 +54,8 @@ class PrismGeometryTest(parameterized.TestCase):
   def test_encoded_norm_and_lift_match_intrinsic_gradient(self):
     a, b = _factors()
     grad = jnp.asarray(np.random.default_rng(2).normal(size=(4, 3)), a.dtype)
-    frame = _prism_geometry.geometry(a, b)
-    x, y = _prism_geometry.encode(frame, grad @ b, grad.T @ a)
+    frame = prism._geometry(a, b)
+    x, y = prism._encode(frame, grad @ b, grad.T @ a)
     expected = _dense_projection(a, b, grad)
     np.testing.assert_allclose(
         x @ frame.qb.T + frame.qa @ y.T, expected, atol=3e-6
@@ -67,12 +66,12 @@ class PrismGeometryTest(parameterized.TestCase):
 
   def test_decoded_spherical_noise_has_exact_projector_covariance(self):
     a, b = _factors()
-    frame = _prism_geometry.geometry(a, b)
+    frame = prism._geometry(a, b)
 
     def decode(z):
       x = z[: a.size].reshape(a.shape)
       y = z[a.size :].reshape(b.shape)
-      x, y = _prism_geometry.project(frame, x, y)
+      x, y = prism._project(frame, x, y)
       return (x @ frame.qb.T + frame.qa @ y.T).ravel()
 
     decoder = np.asarray(jax.vmap(decode)(jnp.eye(a.size + b.size))).T
@@ -92,25 +91,25 @@ class PrismGeometryTest(parameterized.TestCase):
       a = jnp.zeros_like(a)
     else:
       b = jnp.zeros_like(b)
-    frame = _prism_geometry.geometry(a, b)
+    frame = prism._geometry(a, b)
     grad = jnp.reshape(jnp.arange(12, dtype=a.dtype), (4, 3))
-    x, y = _prism_geometry.encode(frame, grad @ b, grad.T @ a)
+    x, y = prism._encode(frame, grad @ b, grad.T @ a)
     expected = _dense_projection(a, b, grad)
     np.testing.assert_allclose(
         x @ frame.qb.T + frame.qa @ y.T, expected, atol=5e-6
     )
-    unchanged = _prism_geometry.retract(frame, 0.0 * x, 0.0 * y)
+    unchanged = prism._retract(frame, 0.0 * x, 0.0 * y)
     np.testing.assert_array_equal(unchanged[0], a)
     np.testing.assert_array_equal(unchanged[1], b)
-    new_a, new_b = _prism_geometry.retract(frame, -0.05 * x, -0.05 * y)
+    new_a, new_b = prism._retract(frame, -0.05 * x, -0.05 * y)
     np.testing.assert_allclose(new_a @ new_b.T, -0.05 * expected, atol=2e-6)
 
   def test_retraction_matches_dense_best_rank(self):
     a, b = _factors()
-    frame = _prism_geometry.geometry(a, b)
+    frame = prism._geometry(a, b)
     grad = jnp.asarray(np.random.default_rng(41).normal(size=(4, 3)), a.dtype)
-    x, y = _prism_geometry.encode(frame, grad @ b, grad.T @ a)
-    new_a, new_b = _prism_geometry.retract(frame, -0.3 * x, -0.3 * y)
+    x, y = prism._encode(frame, grad @ b, grad.T @ a)
+    new_a, new_b = prism._retract(frame, -0.3 * x, -0.3 * y)
     expected = _best_rank(a @ b.T - 0.3 * _dense_projection(a, b, grad), 2)
     np.testing.assert_allclose(new_a @ new_b.T, expected, atol=4e-6)
 
@@ -264,6 +263,50 @@ class PrismTrainingTest(parameterized.TestCase):
           params2['A'] @ params2['B'].T,
           atol=5e-5,
       )
+
+  @parameterized.parameters(False, True)
+  def test_polar_coordinates_match_dense_projection(self, zero_b):
+    a, b = _factors()
+    if zero_b:
+      b = jnp.zeros_like(b)
+    g = jnp.array(np.random.default_rng(3).normal(size=(4, 3)), a.dtype)
+    params = {'A': a, 'B': b}
+    opt = optimizers.prism(0.001, _pair_fn, noise_stddev=0.2)
+    transform = opt.pre_clipping_transform(opt.init(params))
+    grads = {'A': g @ b, 'B': g.T @ a}
+    encoded = transform(grads)
+
+    def polar(factor):
+      u, _, vh = np.linalg.svd(factor, full_matrices=False)
+      return u @ vh
+
+    qa = polar(a)
+    qb = np.zeros_like(b) if zero_b else polar(b)
+    expected_a = (np.eye(a.shape[0]) - qa @ qa.T) @ g @ qb
+    expected_b = g.T @ qa
+    np.testing.assert_allclose(encoded['A'], expected_a, atol=2e-6)
+    np.testing.assert_allclose(encoded['B'], expected_b, atol=2e-6)
+    decoded = transform(encoded, inverse=True)
+    for role in grads:
+      np.testing.assert_allclose(decoded[role], grads[role], atol=5e-6)
+
+  def test_polar_update_matches_rotated_svd_update(self):
+    a, b = _factors()
+    params = {'A': a, 'B': b}
+    raw = optimizers.prism(
+        0.001, _pair_fn, noise_stddev=0.2, polar_coordinates=False
+    )
+    polar = optimizers.prism(0.001, _pair_fn, noise_stddev=0.2)
+    rng = np.random.default_rng(19)
+    x = jnp.array(rng.normal(size=a.shape), a.dtype)
+    y = jnp.array(rng.normal(size=b.shape), b.dtype)
+    state = raw.init(params)
+    frame = state.frames[0]
+    rotated = {'A': x @ frame.right.rotation, 'B': y @ frame.left.rotation}
+    expected, _ = raw.update({'A': x, 'B': y}, state, params)
+    actual, _ = polar.update(rotated, polar.init(params), params)
+    for role in params:
+      np.testing.assert_allclose(actual[role], expected[role], atol=2e-6)
 
   def test_inverse_transform_recovers_factor_pullbacks(self):
     params = _model()
