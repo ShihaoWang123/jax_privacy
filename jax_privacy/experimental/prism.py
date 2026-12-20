@@ -15,10 +15,10 @@
 """PRISM for differentially private optimization of low-rank adapters.
 
 The optimizer encodes each example's gradients in tangent coordinates.
-Use scalar global clipping across all pairs, then add independent Gaussian
-noise with the existing JAX Privacy privatizer. The optimizer consumes this
-single release, computes the adaptive direction, and retracts to the adapter
-rank. See `Wang and Zhang (2026) <https://arxiv.org/abs/2606.00944>`_.
+Use scalar global clipping across all pairs, then add Gaussian noise with
+the JAX Privacy privatizer. The optimizer consumes this single release,
+computes the adaptive direction, and retracts to the adapter rank.
+See `Wang and Zhang (2026) <https://arxiv.org/abs/2606.00944>`_.
 """
 
 from __future__ import annotations
@@ -31,8 +31,6 @@ import jax
 import jax.numpy as jnp
 import jax_privacy
 from jax_privacy import _validate
-from jax_privacy.experimental import _prism_adaptive
-from jax_privacy.experimental import _prism_geometry
 
 
 class LoRAFactor(typing.NamedTuple):
@@ -62,6 +60,237 @@ _PairFn = collections.abc.Callable[
     | tuple[collections.abc.Hashable, typing.Literal['A', 'B']]
     | None,
 ]
+
+
+class _Factor(typing.NamedTuple):
+  """Thin SVD of one column factor and its numerical support."""
+
+  value: jax.Array
+  basis: jax.Array
+  active: jax.Array
+  coefficients: jax.Array
+  inverse: jax.Array
+  rotation: jax.Array
+
+  @property
+  def support(self) -> jax.Array:
+    """Left singular vectors with null directions set to zero."""
+    return self.basis * self.active
+
+
+class _Frame(typing.NamedTuple):
+  """Bases and small coordinate maps for a single LoRA module."""
+
+  left: _Factor
+  right: _Factor
+
+  @property
+  def qa(self) -> jax.Array:
+    """Orthonormal basis of the column space, padded with zero columns."""
+    return self.left.support
+
+  @property
+  def qb(self) -> jax.Array:
+    """Orthonormal basis of the row space, padded with zero columns."""
+    return self.right.support
+
+  @property
+  def core(self) -> jax.Array:
+    """Product in the two unmasked thin bases, including small components."""
+    return self.left.coefficients @ self.right.coefficients.T
+
+
+def _to_polar(frame, x, y):
+  return x @ frame.right.rotation, y @ frame.left.rotation
+
+
+def _from_polar(frame, x, y):
+  return x @ frame.right.rotation.T, y @ frame.left.rotation.T
+
+
+def _factor(value):
+  """Builds supported coordinates without squaring the condition number."""
+  basis, singular, vh = jnp.linalg.svd(value, full_matrices=False)
+  tol = jnp.finfo(value.dtype).eps * max(value.shape) * singular[0]
+  active = singular > tol
+  reciprocal = active / jnp.where(active, singular, 1)
+  rotation = jnp.where(
+      jnp.all(active), vh, jnp.eye(vh.shape[0], dtype=vh.dtype)
+  )
+  return _Factor(
+      value, basis, active, singular[:, None] * vh, vh.T * reciprocal, rotation
+  )
+
+
+def _geometry(a: jax.Array, b: jax.Array) -> _Frame:
+  """Builds a frame for Z = A B-transpose, keeping the rank axis last."""
+  dtype = jnp.result_type(a, b, jnp.float32)
+  return _Frame(_factor(a.astype(dtype)), _factor(b.astype(dtype)))
+
+
+def _project(
+    frame: _Frame, x: jax.Array, y: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+  """Orthogonally projects coordinates onto the range of the tangent encoder."""
+  qa = frame.qa
+  x = x - qa @ (qa.T @ x)
+  return x * frame.right.active, y * frame.left.active
+
+
+def _encode(
+    frame: _Frame, grad_a: jax.Array, grad_b: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+  """Encodes an intrinsic per-example gradient into two isometric blocks.
+
+  With column factors, the chain rule gives grad_a = G B and grad_b = G.T A.
+  Undoing each factor's small right coefficient matrix recovers G Qb and
+  G.T Qa. Removing the column space of A from the first block makes their
+  decoded contributions Frobenius-orthogonal. Leading batch axes are allowed.
+  """
+  return _project(
+      frame, grad_a @ frame.right.inverse, grad_b @ frame.left.inverse
+  )
+
+
+def _alignment(
+    a: jax.Array, b: jax.Array, ref_a: jax.Array, ref_b: jax.Array
+) -> jax.Array:
+  """Returns the shared orthogonal rotation closest to the reference factors."""
+  u, _, vh = jnp.linalg.svd(a.T @ ref_a + b.T @ ref_b, full_matrices=False)
+  return u @ vh
+
+
+def _retract(
+    frame: _Frame,
+    dx: jax.Array,
+    dy: jax.Array,
+    *,
+    align_to: tuple[jax.Array, jax.Array] | None = None,
+) -> tuple[jax.Array, jax.Array]:
+  """Truncates Z + dx Qb.T + Qa dy.T to rank r using at most a 2r core."""
+  dx = dx * frame.right.active
+  dy = dy * frame.left.active
+
+  def take_step():
+    left = jnp.concatenate((frame.left.basis, dx), axis=1)
+    base = frame.right.basis @ frame.core.T
+    right = jnp.concatenate((base + dy, frame.right.basis), axis=1)
+    ql, rl = jnp.linalg.qr(left)
+    qr, rr = jnp.linalg.qr(right)
+    u, s, vh = jnp.linalg.svd(rl @ rr.T, full_matrices=False)
+    rank = frame.qa.shape[1]
+    root = jnp.sqrt(s[:rank])
+    a, b = (ql @ u[:, :rank]) * root, (qr @ vh[:rank].T) * root
+    if align_to is not None:
+      rotation = _alignment(a, b, *align_to)
+      a, b = a @ rotation, b @ rotation
+    return a, b
+
+  return jax.lax.cond(
+      jnp.any(dx != 0) | jnp.any(dy != 0),
+      take_step,
+      lambda: (frame.left.value, frame.right.value),
+  )
+
+
+class _Moments(typing.NamedTuple):
+  """First and rank-by-rank second moments in aligned factor coordinates."""
+
+  count: jax.Array
+  first_a: jax.Array
+  first_b: jax.Array
+  second_a: jax.Array
+  second_b: jax.Array
+
+
+def _init_moments(frame: _Frame) -> _Moments:
+  """Initializes adaptive moments for one pair."""
+  rank = frame.left.value.shape[1]
+  second = jnp.zeros((rank, rank), dtype=frame.left.value.dtype)
+  return _Moments(
+      jnp.zeros((), dtype=jnp.int32),
+      jnp.zeros_like(frame.left.value),
+      jnp.zeros_like(frame.right.value),
+      second,
+      second,
+  )
+
+
+def _direction(grad, first, second, count, beta1, beta2, eps, floor):
+  """Applies the bias-corrected, spectrally clamped right preconditioner."""
+  first = beta1 * first + (1 - beta1) * grad
+  gram = (grad.T @ grad) / grad.shape[0]
+  second = beta2 * second + (1 - beta2) * gram
+  correct_first = -jnp.expm1(count * jnp.log1p(-(1 - beta1)))
+  correct_second = -jnp.expm1(count * jnp.log1p(-(1 - beta2)))
+  second_hat = second / correct_second
+  values, vectors = jnp.linalg.eigh(second_hat)
+  values = jnp.maximum(jnp.maximum(values, 0) + eps, floor)
+  values = jnp.maximum(values, values[-1] / 1e4)
+  inverse_root = (vectors * jax.lax.rsqrt(values)) @ vectors.T
+  return (first / correct_first) @ inverse_root, first, second
+
+
+def _adaptive_step(
+    frame: _Frame,
+    x: jax.Array,
+    y: jax.Array,
+    moments: _Moments,
+    *,
+    learning_rate: float,
+    noise_stddev: float,
+    beta1: float,
+    beta2: float,
+    eps: float,
+) -> tuple[jax.Array, jax.Array, _Moments]:
+  """Lifts a private tangent in a balanced gauge and retracts an adaptive step.
+
+  At a singular product a balanced lift can lose the accessible tangent
+  directions. In that case take the projected gradient step and reset moments.
+  """
+  x, y = _project(frame, x, y)
+  left, singular, right_t = jnp.linalg.svd(frame.core, full_matrices=False)
+  rank = singular.size
+  threshold = jnp.finfo(singular.dtype).eps * rank * singular[0]
+  full_rank = (
+      jnp.all(frame.left.active)
+      & jnp.all(frame.right.active)
+      & (singular[-1] > threshold)
+  )
+
+  def adaptive_step():
+    u, v = frame.qa @ left, frame.qb @ right_t.T
+    root = jnp.sqrt(singular)
+    balanced_a, balanced_b = u * root, v * root
+    rotation = _alignment(
+        balanced_a, balanced_b, frame.left.value, frame.right.value
+    )
+    balanced_a, balanced_b = balanced_a @ rotation, balanced_b @ rotation
+
+    y_u = y @ left
+    overlap = y_u.T @ v
+    weights = overlap / (singular[:, None] + singular[None, :])
+    grad_a = (x @ right_t.T) / root + u @ (weights * root)
+    grad_b = (y_u - v @ overlap.T) / root + v @ (weights.T * root)
+    count = moments.count + 1
+    floor = 0.5 * noise_stddev**2
+    args = count, beta1, beta2, eps, floor
+    dir_a, first_a, second_a = _direction(
+        grad_a @ rotation, moments.first_a, moments.second_a, *args
+    )
+    dir_b, first_b, second_b = _direction(
+        grad_b @ rotation, moments.first_b, moments.second_b, *args
+    )
+    dx = -learning_rate * (dir_a @ (frame.qb.T @ balanced_b).T)
+    dy = -learning_rate * (dir_b @ (frame.qa.T @ balanced_a).T)
+    new_a, new_b = _retract(frame, dx, dy, align_to=(balanced_a, balanced_b))
+    return new_a, new_b, _Moments(count, first_a, first_b, second_a, second_b)
+
+  def singular_step():
+    new_a, new_b = _retract(frame, -learning_rate * x, -learning_rate * y)
+    return new_a, new_b, _init_moments(frame)
+
+  return jax.lax.cond(full_rank, adaptive_step, singular_step)
 
 
 class _Leaf(typing.NamedTuple):
@@ -150,8 +379,9 @@ def prism(
     *,
     noise_stddev: float,
     adaptive: bool = True,
+    polar_coordinates: bool = True,
     beta1: float = 0.9,
-    beta2: float = 0.999,
+    beta2: float = 0.99,
     eps: float = 1e-8,
 ) -> jax_privacy.optimizers.AugmentedGradientTransformation:
   """Builds a PRISM optimizer for a model with registered LoRA pairs.
@@ -165,9 +395,12 @@ def prism(
     noise_stddev: Actual Gaussian standard deviation per released coordinate,
       after any normalization. For a clipped mean with threshold ``C``, public
       denominator ``b``, and noise multiplier ``sigma``, pass ``sigma * C / b``.
+      For BandMF, use the RMS of the per-step standard deviations.
       This parameter sets the adaptive floor. The privatizer adds the noise.
     adaptive: Apply PRISM's matrix preconditioner. Disable to take intrinsic
       gradient steps followed by rank truncation.
+    polar_coordinates: Use the polar basis U @ V.T for full-rank factors.
+      This cancels paired sign flips in the singular vectors across steps.
     beta1: Decay of the first moment.
     beta2: Decay of the rank-by-rank second moment.
     eps: Positive regularizer for the inverse square root.
@@ -218,14 +451,9 @@ def prism(
     pairs = _find_pairs(path_leaves, pair_fn)
     leaves = [value for _, value in path_leaves]
     frames = tuple(
-        _prism_geometry.geometry(a.columns(leaves), b.columns(leaves))
-        for a, b in pairs
+        _geometry(a.columns(leaves), b.columns(leaves)) for a, b in pairs
     )
-    moments = (
-        tuple(_prism_adaptive.init_moments(f) for f in frames)
-        if adaptive
-        else ()
-    )
+    moments = tuple(_init_moments(f) for f in frames) if adaptive else ()
     return _State(frames, moments, pairs, tree)
 
   def pre_clipping_transform(state):
@@ -235,12 +463,16 @@ def prism(
       for (a, b), frame in zip(state.pairs, state.frames):
         x, y = a.columns(leaves), b.columns(leaves)
         if inverse:
-          x, y = _prism_geometry.project(frame, x, y)
+          if polar_coordinates:
+            x, y = _from_polar(frame, x, y)
+          x, y = _project(frame, x, y)
           left, right = frame.left.value, frame.right.value
           gx = x @ (frame.qb.T @ right) + frame.qa @ (y.T @ right)
           gy = y @ (frame.qa.T @ left) + frame.qb @ (x.T @ left)
         else:
-          gx, gy = _prism_geometry.encode(frame, x, y)
+          gx, gy = _encode(frame, x, y)
+          if polar_coordinates:
+            gx, gy = _to_polar(frame, gx, gy)
         result[a.index], result[b.index] = a.restore(gx), b.restore(gy)
       return state.tree.unflatten(result)
 
@@ -254,8 +486,10 @@ def prism(
     frames, moments = [], []
     for i, ((a, b), frame) in enumerate(zip(state.pairs, state.frames)):
       x, y = a.columns(privatized), b.columns(privatized)
+      if polar_coordinates:
+        x, y = _from_polar(frame, x, y)
       if adaptive:
-        new_a, new_b, moment = _prism_adaptive.step(
+        new_a, new_b, moment = _adaptive_step(
             frame,
             x,
             y,
@@ -268,15 +502,13 @@ def prism(
         )
         moments.append(moment)
       else:
-        x, y = _prism_geometry.project(frame, x, y)
-        new_a, new_b = _prism_geometry.retract(
-            frame, -learning_rate * x, -learning_rate * y
-        )
+        x, y = _project(frame, x, y)
+        new_a, new_b = _retract(frame, -learning_rate * x, -learning_rate * y)
       old_a, old_b = a.columns(leaves), b.columns(leaves)
       da, db = new_a - old_a, new_b - old_b
       result[a.index], result[b.index] = a.restore(da), b.restore(db)
       frames.append(
-          _prism_geometry.geometry(
+          _geometry(
               (old_a + da).astype(old_a.dtype), (old_b + db).astype(old_b.dtype)
           )
       )
